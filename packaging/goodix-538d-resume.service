@@ -1,0 +1,11 @@
+[Unit]
+Description=Read-only Goodix 538d fingerprint presence check after resume
+Documentation=https://github.com/VasigaranAndAngel/goodix-538d-linux
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/goodix-538d/goodix-538d-resume.sh
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

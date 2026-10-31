@@ -1,0 +1,59 @@
+--- a/libfprint/drivers/goodixtls/goodix53xd.c
++++ b/libfprint/drivers/goodixtls/goodix53xd.c
+@@ -68,8 +68,17 @@
+ // Finger presence is detected from the number of SIFT keypoints SIGFM finds:
+ // an empty platen yields ~0, a finger yields many. (The raw dynamic range is
+ // useless here: fixed saturated/dead pixels keep it pinned high even with no
+-// finger.) Provisional; tune from the "capture keypoints" debug values.
+-#define GOODIX53XD_FINGER_MIN_KEYPOINTS 5
++// finger.) Measured over ~7.6k captured frames: empty platen reported 0 almost
++// always (one outlier at 25, which used to produce a false "not matched" with
++// no finger at the old threshold of 5), genuine presses 34-79. 30 keeps the
++// outlier out while still accepting weak presses.
++#define GOODIX53XD_FINGER_MIN_KEYPOINTS 30
++
++// The image-read window is derived from the four FDT calibration bytes in the
++// OTP (offsets 33, 41, 42, 43) plus a per-unit offset. The previous code built
++// the window from OTP 26/45 minus 6/4, which reads a window shifted by ~6 rows
++// on this sensor.
++#define GOODIX53XD_IMG_WINDOW_OFFSET 0x7f
+ // Delay between finger-detection polls (ms).
+ #define GOODIX53XD_FINGER_POLL_MS 80
+ // Print data format: (version, calibration session id, raw 12-bit frames).
+@@ -312,6 +325,17 @@
+     g_clear_pointer(&self->otp, g_free);
+     self->otp = g_malloc(64);
+     memcpy(self->otp, data, 64);
++    // One line per device open, so the journal records which image window is
++    // actually used.
++    fp_dbg("OTP image window: %02x %02x %02x %02x -> %02x %02x %02x %02x "
++           "(+0x%02x)",
++           (guint) self->otp[33], (guint) self->otp[41],
++           (guint) self->otp[42], (guint) self->otp[43],
++           (guint) (self->otp[33] + GOODIX53XD_IMG_WINDOW_OFFSET),
++           (guint) (self->otp[41] + GOODIX53XD_IMG_WINDOW_OFFSET),
++           (guint) (self->otp[42] + GOODIX53XD_IMG_WINDOW_OFFSET),
++           (guint) (self->otp[43] + GOODIX53XD_IMG_WINDOW_OFFSET),
++           (guint) GOODIX53XD_IMG_WINDOW_OFFSET);
+     fpi_ssm_next_state(ssm);
+ }
+ 
+@@ -567,9 +591,15 @@
+ static void capture_get_img(FpDevice* dev, FpiSsm* ssm)
+ {
+     FpiDeviceGoodixTls53XD* self = FPI_DEVICE_GOODIXTLS53XD(dev);
+-    guint8 payload[] = {0x41,           0x03, self->otp[26], 0x00,
+-                        self->otp[26] - 6, 0x00, self->otp[45], 0x00,
+-                        self->otp[45] - 4, 0x00};
++    // Use the FDT calibration bytes plus the per-unit offset (see
++    // GOODIX53XD_IMG_WINDOW_OFFSET).
++    guint8 payload[] = {
++        0x41, 0x03,
++        (guint8) (self->otp[33] + GOODIX53XD_IMG_WINDOW_OFFSET), 0x00,
++        (guint8) (self->otp[41] + GOODIX53XD_IMG_WINDOW_OFFSET), 0x00,
++        (guint8) (self->otp[42] + GOODIX53XD_IMG_WINDOW_OFFSET), 0x00,
++        (guint8) (self->otp[43] + GOODIX53XD_IMG_WINDOW_OFFSET), 0x00,
++    };
+     goodix_tls_read_image(dev, payload, sizeof(payload), on_capture_image, ssm);
+ }
+ 

@@ -1,0 +1,3 @@
+# Patch context lines containing a single space are valid diff syntax; do not
+# report them as whitespace errors.
+*.patch -whitespace

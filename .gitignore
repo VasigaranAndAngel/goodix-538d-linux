@@ -1,0 +1,27 @@
+# Build and packaging outputs
+build/
+pkg/
+src/
+*.pkg.tar.*
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Editor/OS
+.DS_Store
+.idea/
+.vscode/
+
+# makepkg caches file:// sources and the upstream tarball in $startdir
+/fix-tests-foreach.patch
+/goodix53xd-window.patch
+/99-fingerprint-goodix.rules
+/v1.94.10-goodix538d.2.tar.gz
