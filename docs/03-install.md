@@ -22,12 +22,13 @@ This package is for Linux-only use. If the sensor was previously used by Windows
 makepkg -si
 ```
 
-The package is `libfprint-goodix-538d` `1.94.10-1`. It provides `libfprint`, so it will replace/conflict with the distribution `libfprint`. That is intentional: the fork contains the 538d driver and matcher.
+The package is `libfprint-goodix-538d` `1.94.10-2`. It provides `libfprint`, so it will replace/conflict with the distribution `libfprint`. That is intentional: the fork contains the 538d driver and matcher.
 
 The PKGBUILD applies:
 
 1. `fix-tests-foreach.patch`
 2. `goodix53xd-window.patch`
+3. `goodix53xd-verify-retry.patch`
 
 It also installs `99-fingerprint-goodix.rules` under `/usr/lib/udev/rules.d/`.
 
@@ -40,6 +41,7 @@ git checkout v1.94.10-goodix538d.2
 
 patch -Np1 -i /path/to/goodix-538d-linux/patches/fix-tests-foreach.patch
 patch -Np1 -i /path/to/goodix-538d-linux/patches/goodix53xd-window.patch
+patch -Np1 -i /path/to/goodix-538d-linux/patches/goodix53xd-verify-retry.patch
 
 meson setup build -Ddrivers=goodixtls53xd -Dintrospection=false -Ddoc=false
 ninja -C build

@@ -4,10 +4,13 @@ A Linux fix for the Goodix `27c6:538d` (`GM168SEC`) fingerprint reader used in m
 
 This sensor works on Windows out of the box. After multiple attempts to fix it on Linux, I tried to find out how Windows handles the sensor and found the bug.
 
-This repository fixes two Linux-side capture bugs that caused those failures:
+This repository fixes the Linux-side capture problems that caused those failures:
 
 1. **The image window was built from the wrong calibration fields.** The old code used `OTP[26]` and `OTP[45]` minus 6/4, which read a window shifted by about six rows. The patch uses the four FDT bytes at `OTP[33]`, `OTP[41]`, `OTP[42]`, and `OTP[43]` plus a per-unit offset.
-2. **The finger-presence gate was too low.** The old keypoint threshold of 5 accepted an empty-platen outlier, producing a “not matched” result with no finger. The patch raises the threshold to 30, which still accepts genuine presses measured at 34–79 keypoints. The result is a Linux-only fix. It does not add a kernel module, flash firmware, or require vendor software.
+2. **The finger-presence gate was too low.** The old keypoint threshold of 5 accepted an empty-platen outlier, producing a “not matched” result with no finger. The patch raises the threshold to 30, which still accepts genuine presses measured at 34–79 keypoints.
+3. **Verification gave each touch only one frame.** A sweaty or slightly misplaced press could fail before a usable frame was captured. The verifier now tries two frames per touch and lets the matcher see frames that are weaker than the enrollment gate; the SIGFM score threshold is unchanged.
+
+The result is a Linux-only fix. It does not add a kernel module, flash firmware, or require vendor software.
 
 ## Status
 
@@ -15,6 +18,7 @@ This repository fixes two Linux-side capture bugs that caused those failures:
 | --- | --- |
 | Linux-only enrollment and verify | Working on the tested unit |
 | Image window | Uses the FDT calibration bytes and a per-unit offset |
+| Marginal/sweaty presses | Tries a second frame per touch; hardware validation pending |
 | False match with no finger | Fixed by the keypoint gate |
 | Hibernate/resume | Optional read-only sensor-presence check |
 | New kernel module | Not needed; the sensor is USB + `libfprint`/`fprintd` |
@@ -24,7 +28,7 @@ This repository fixes two Linux-side capture bugs that caused those failures:
 ## Tested environment
 
 - Arch Linux, kernel `7.2.9-arch1-1`
-- `libfprint-goodix-538d` `1.94.10-1` (the package in this repository)
+- `libfprint-goodix-538d` `1.94.10-2` (the package in this repository)
 - Fork tag `v1.94.10-goodix538d.2` (commit `037912c1`)
 - `fprintd` `1.94.5-2`
 - Sensor: APP `GF5298_GM168SEC_APP_13016`, IAP `MILAN_GM168SEC_IAP_10007`
@@ -61,6 +65,7 @@ git checkout v1.94.10-goodix538d.2
 
 patch -Np1 -i /path/to/goodix-538d-linux/patches/fix-tests-foreach.patch
 patch -Np1 -i /path/to/goodix-538d-linux/patches/goodix53xd-window.patch
+patch -Np1 -i /path/to/goodix-538d-linux/patches/goodix53xd-verify-retry.patch
 
 meson setup build -Ddrivers=goodixtls53xd -Dintrospection=false -Ddoc=false
 ninja -C build

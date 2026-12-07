@@ -1,0 +1,277 @@
+--- a/libfprint/drivers/goodixtls/goodix53xd.c
++++ b/libfprint/drivers/goodixtls/goodix53xd.c
+@@ -81,6 +81,15 @@
+ #define GOODIX53XD_IMG_WINDOW_OFFSET 0x7f
+ // Delay between finger-detection polls (ms).
+ #define GOODIX53XD_FINGER_POLL_MS 80
++// Try more than one frame per finger-down. A marginal first frame (sweat,
++// partial contact, a little movement) should not end the attempt; the next
++// frame may be good enough to match.
++#define GOODIX53XD_VERIFY_FRAMES 2U
++// Verification accepts weaker frames than enrollment. Sweat and partial
++// contact can drop the keypoint count below the enrollment gate, but the
++// SIGFM score still has to pass. Enrollment keeps the stricter gate so blank
++// frames are not stored as samples.
++#define GOODIX53XD_VERIFY_MIN_KEYPOINTS GOODIX53XD_MIN_CAPTURE_KEYPOINTS
+ // Print data format: (version, calibration session id, raw 12-bit frames).
+ // Version 1 prints (plain "aay" of 8-bit images without fixed-pattern
+ // removal) are rejected and must be re-enrolled.
+@@ -129,6 +138,12 @@
+   // before calling fpi_ssm_mark_failed(), which asserts none is pending.
+   gboolean poll_timeout_pending;
+ 
++  // Number of frames tried in the current verify/identify finger-down
++  // attempt, and whether any of them reached the stronger enrollment
++  // finger-presence gate.
++  guint verify_frames_tried;
++  gboolean verify_saw_strong_finger;
++
+   // Deferred verify/identify result reporting
+   gboolean verify_wait_finger_up;
+   gboolean pending_result_report;
+@@ -577,6 +592,11 @@
+     return self->last_keypoints >= GOODIX53XD_FINGER_MIN_KEYPOINTS;
+ }
+ 
++static gboolean verify_finger_is_present(FpiDeviceGoodixTls53XD* self)
++{
++    return self->last_keypoints >= GOODIX53XD_VERIFY_MIN_KEYPOINTS;
++}
++
+ // Re-jump the task SSM to target_state after a short delay.
+ // Uses fpi_ssm_jump_to_state_delayed so the pending timeout is stored in
+ // ssm->timeout and automatically cancelled if the SSM is freed (e.g. via
+@@ -985,12 +1005,14 @@
+     }
+ 
+     case VERIFY_CAPTURE_CHECK:
+-        if (!finger_is_present(self)) {
++        if (!verify_finger_is_present(self)) {
+             dump_empty_sample(self);
+             g_clear_pointer(&self->captured_image, g_free);
+             poll_again(dev, ssm, VERIFY_CAPTURE);
+             return;
+         }
++        if (self->last_keypoints >= GOODIX53XD_FINGER_MIN_KEYPOINTS)
++            self->verify_saw_strong_finger = TRUE;
+         fpi_ssm_next_state(ssm);
+         break;
+ 
+@@ -999,92 +1021,125 @@
+         SigfmImgInfo* probe = sigfm_extract(self->captured_image,
+                                             GOODIX53XD_WIDTH, GOODIX53XD_HEIGHT);
+         int keypoints = sigfm_keypoints_count(probe);
+-        fp_dbg("verify: capture keypoints %d (min %d)", keypoints,
+-               GOODIX53XD_MIN_CAPTURE_KEYPOINTS);
++        gboolean retry_frame = FALSE;
+ 
+-        if (keypoints < GOODIX53XD_MIN_CAPTURE_KEYPOINTS) {
+-            if (action == FPI_DEVICE_ACTION_IDENTIFY)
++        self->verify_frames_tried++;
++        fp_dbg("verify: frame %u/%u capture keypoints %d (min %d)",
++               self->verify_frames_tried, GOODIX53XD_VERIFY_FRAMES,
++               keypoints, GOODIX53XD_VERIFY_MIN_KEYPOINTS);
++
++        if (keypoints < GOODIX53XD_VERIFY_MIN_KEYPOINTS) {
++            if (self->verify_frames_tried < GOODIX53XD_VERIFY_FRAMES) {
++                retry_frame = TRUE;
++            }
++            else if (action == FPI_DEVICE_ACTION_IDENTIFY) {
+                 queue_identify_report(
+                     self, NULL,
+                     fpi_device_retry_new(FP_DEVICE_RETRY_REMOVE_FINGER));
+-            else
++                self->verify_wait_finger_up = TRUE;
++            }
++            else {
+                 queue_verify_report(
+                     self, FPI_MATCH_ERROR,
+                     fpi_device_retry_new(FP_DEVICE_RETRY_REMOVE_FINGER));
+-
+-            self->verify_wait_finger_up = TRUE;
+-            sigfm_free_info(probe);
+-            g_clear_pointer(&self->captured_image, g_free);
+-            flush_pending_result(dev);
+-            fpi_ssm_next_state(ssm);
+-            return;
++                self->verify_wait_finger_up = TRUE;
++            }
+         }
++        else {
++            dump_sample(self, "verify");
+ 
+-        dump_sample(self, "verify");
++            if (action == FPI_DEVICE_ACTION_IDENTIFY) {
++                GPtrArray* gallery = NULL;
++                FpPrint* match = NULL;
++                int best_score = 0;
++
++                fpi_device_get_identify_data(dev, &gallery);
++                for (guint i = 0; i < gallery->len; i++) {
++                    FpPrint* tmpl = g_ptr_array_index(gallery, i);
++                    GVariant* tmpl_data = NULL;
++                    g_object_get(G_OBJECT(tmpl), "fpi-data", &tmpl_data, NULL);
++                    if (tmpl_data == NULL)
++                        continue;
++                    int score = match_against_template(self, tmpl_data);
++                    g_variant_unref(tmpl_data);
++                    if (score < 0) {
++                        fp_warn("identify: gallery[%u] has an outdated print "
++                                "format, re-enroll it", i);
++                        continue;
++                    }
++                    fp_dbg("identify: gallery[%u] sigfm corroborated %d", i,
++                           score);
++                    if (score >= GOODIX53XD_SIGFM_BEST_MIN &&
++                        score > best_score) {
++                        best_score = score;
++                        match = tmpl;
++                    }
++                }
+ 
+-        if (action == FPI_DEVICE_ACTION_IDENTIFY) {
+-            GPtrArray* gallery = NULL;
+-            FpPrint* match = NULL;
+-            int best_score = 0;
+-
+-            fpi_device_get_identify_data(dev, &gallery);
+-            for (guint i = 0; i < gallery->len; i++) {
+-                FpPrint* tmpl = g_ptr_array_index(gallery, i);
+-                GVariant* tmpl_data = NULL;
+-                g_object_get(G_OBJECT(tmpl), "fpi-data", &tmpl_data, NULL);
+-                if (tmpl_data == NULL)
+-                    continue;
+-                int score = match_against_template(self, tmpl_data);
+-                g_variant_unref(tmpl_data);
+-                if (score < 0) {
+-                    fp_warn("identify: gallery[%u] has an outdated print "
+-                            "format, re-enroll it", i);
+-                    continue;
++                if (match != NULL) {
++                    queue_identify_report(self, match, NULL);
++                    self->verify_wait_finger_up = FALSE;
+                 }
+-                fp_dbg("identify: gallery[%u] sigfm corroborated %d", i, score);
+-                if (score >= GOODIX53XD_SIGFM_BEST_MIN && score > best_score) {
+-                    best_score = score;
+-                    match = tmpl;
++                else if (self->verify_frames_tried <
++                         GOODIX53XD_VERIFY_FRAMES) {
++                    retry_frame = TRUE;
++                }
++                else if (!self->verify_saw_strong_finger) {
++                    queue_identify_report(
++                        self, NULL,
++                        fpi_device_retry_new(FP_DEVICE_RETRY_REMOVE_FINGER));
++                    self->verify_wait_finger_up = TRUE;
++                }
++                else {
++                    queue_identify_report(self, NULL, NULL);
++                    self->verify_wait_finger_up = TRUE;
+                 }
+-            }
+-
+-            if (match != NULL) {
+-                queue_identify_report(self, match, NULL);
+-                self->verify_wait_finger_up = FALSE;
+             }
+             else {
+-                queue_identify_report(self, NULL, NULL);
+-                self->verify_wait_finger_up = TRUE;
+-            }
+-        }
+-        else {
+-            FpPrint* print = NULL;
+-            GVariant* data = NULL;
+-            int best_score = 0;
+-
+-            fpi_device_get_verify_data(dev, &print);
+-            g_object_get(G_OBJECT(print), "fpi-data", &data, NULL);
+-            if (data != NULL) {
+-                // Outdated formats were refused in dev_verify().
+-                best_score = MAX(match_against_template(self, data), 0);
+-                g_variant_unref(data);
+-            }
+-            fp_dbg("verify: corroborated sigfm %d (min %d)", best_score,
+-                   GOODIX53XD_SIGFM_BEST_MIN);
++                FpPrint* print = NULL;
++                GVariant* data = NULL;
++                int best_score = 0;
++
++                fpi_device_get_verify_data(dev, &print);
++                g_object_get(G_OBJECT(print), "fpi-data", &data, NULL);
++                if (data != NULL) {
++                    // Outdated formats were refused in dev_verify().
++                    best_score = MAX(match_against_template(self, data), 0);
++                    g_variant_unref(data);
++                }
++                fp_dbg("verify: corroborated sigfm %d (min %d)", best_score,
++                       GOODIX53XD_SIGFM_BEST_MIN);
+ 
+-            if (best_score >= GOODIX53XD_SIGFM_BEST_MIN) {
+-                queue_verify_report(self, FPI_MATCH_SUCCESS, NULL);
+-                self->verify_wait_finger_up = FALSE;
+-            }
+-            else {
+-                queue_verify_report(self, FPI_MATCH_FAIL, NULL);
+-                self->verify_wait_finger_up = TRUE;
++                if (best_score >= GOODIX53XD_SIGFM_BEST_MIN) {
++                    queue_verify_report(self, FPI_MATCH_SUCCESS, NULL);
++                    self->verify_wait_finger_up = FALSE;
++                }
++                else if (self->verify_frames_tried <
++                         GOODIX53XD_VERIFY_FRAMES) {
++                    retry_frame = TRUE;
++                }
++                else if (!self->verify_saw_strong_finger) {
++                    queue_verify_report(
++                        self, FPI_MATCH_ERROR,
++                        fpi_device_retry_new(FP_DEVICE_RETRY_REMOVE_FINGER));
++                    self->verify_wait_finger_up = TRUE;
++                }
++                else {
++                    queue_verify_report(self, FPI_MATCH_FAIL, NULL);
++                    self->verify_wait_finger_up = TRUE;
++                }
+             }
+         }
+ 
+         sigfm_free_info(probe);
+         g_clear_pointer(&self->captured_image, g_free);
+ 
++        if (retry_frame) {
++            fp_dbg("verify: retrying with another frame");
++            poll_again(dev, ssm, VERIFY_CAPTURE);
++            return;
++        }
++
+         if (self->verify_wait_finger_up)
+             flush_pending_result(dev);
+ 
+@@ -1107,7 +1162,7 @@
+         break;
+ 
+     case VERIFY_WAIT_UP_CHECK:
+-        if (finger_is_present(self)) {
++        if (verify_finger_is_present(self)) {
+             g_clear_pointer(&self->captured_image, g_free);
+             poll_again(dev, ssm, VERIFY_WAIT_UP);
+             return;
+@@ -1133,6 +1188,8 @@
+ 
+     self->action_result_reported = FALSE;
+     self->verify_wait_finger_up = FALSE;
++    self->verify_frames_tried = 0;
++    self->verify_saw_strong_finger = FALSE;
+ 
+     if (action == FPI_DEVICE_ACTION_IDENTIFY)
+         fpi_device_identify_complete(dev, error);
+@@ -1228,6 +1285,8 @@
+     clear_pending_result(self);
+     self->action_result_reported = FALSE;
+     self->verify_wait_finger_up = FALSE;
++    self->verify_frames_tried = 0;
++    self->verify_saw_strong_finger = FALSE;
+ 
+     self->task_ssm = fpi_ssm_new(dev, verify_run_state, VERIFY_NUM_STATES);
+     fpi_ssm_start(self->task_ssm, verify_ssm_done);

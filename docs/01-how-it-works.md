@@ -11,7 +11,7 @@ The host talks to the sensor over USB. After a short command exchange, the drive
 
 The Linux driver reports the sensor as a 64 × 80 image. The raw frame is packed at 12 bits per pixel, four pixels in six bytes. The driver unpacks it, applies the image window, removes fixed-pattern noise (FPN), and passes the result to SIGFM for keypoint extraction and matching.
 
-## Capture pipeline and the two Linux bugs
+## Capture pipeline and the Linux-side fixes
 
 ### 1. The image window was shifted
 
@@ -36,9 +36,13 @@ The fork already contains SIGFM matching and FPN calibration. Two details matter
 - One enrollment session is not enough. The driver needs at least two enrollment sessions to build a useful FPN calibration in `/var/lib/fprint/goodixtls53xd-fpn.bin`.
 - The driver asks for 16 enrollment samples, and rejects a sample that is too similar to an earlier sample from the same enrollment (duplicate score threshold 5000). This improves coverage on a small sensor.
 
-These enrollment settings are part of the upstream fork; the runtime changes in this repository are limited to the capture window and finger-presence gate.
+These enrollment settings are part of the upstream fork; the runtime changes in this repository are limited to the capture window, the finger-presence gate, and the verify/identify retry policy.
 
-Even with all fixes, this is a small sensor with a limited sensing area. A single press can still fail if the finger is dry, off-center, or moving. The front-end should retry rather than treat one failure as a bad enrollment.
+### 4. Verification used only one frame per touch
+
+The verifier used to capture one frame, match it, and then wait for the finger to lift if it failed. A sweaty or slightly misplaced press could produce a weak first frame even when a usable frame was available a moment later. The verifier now tries two frames per finger-down attempt and lets the matcher see frames that are weaker than the enrollment gate. The SIGFM score threshold is unchanged, so this is not a blanket threshold reduction.
+
+Even with all fixes, this is a small sensor with a limited sensing area. A press can still fail if the finger is dry, off-center, or moving. The retry gives the matcher a second look at the same touch, but it does not make the sensor infallible.
 
 ## Suspend and resume
 
@@ -55,5 +59,5 @@ It does not stop `fprintd`, reset the MCU, write device state, or reflash firmwa
 
 - It does not add a new kernel module. The sensor is USB and user-space (`libfprint`/`fprintd`), not a kernel input device.
 - It does not flash firmware during normal use.
-- It does not make the sensor equal to a good capacitive sensor. It removes two specific sources of failure.
+- It does not make the sensor equal to a good capacitive sensor. It removes specific sources of failure.
 - It does not make the sensor suitable for high-security authentication. The keypoint gate is a capture heuristic, not anti-spoofing.

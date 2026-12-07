@@ -33,6 +33,16 @@ OTP image window: <four OTP bytes> -> <computed window> (+<offset>)
 
 Use it to check a different unit. The offset is per-unit; do not assume it is universal.
 
+### `goodix53xd-verify-retry.patch`
+
+Changes the verify/identify state machine to try two frames per finger-down attempt:
+
+- verification accepts frames with at least 8 keypoints, while enrollment keeps the stricter 30-keypoint gate;
+- a failed or weak frame jumps back to capture instead of reporting failure immediately;
+- the SIGFM score threshold remains 24.
+
+If every frame was weak, the driver asks for a cleaner press instead of reporting a hard “not matched”. The patch does not change enrollment, the print format, or the matcher threshold; existing prints remain valid.
+
 ## Build with the Arch PKGBUILD
 
 The PKGBUILD at the repository root is the tested path:
@@ -41,7 +51,7 @@ The PKGBUILD at the repository root is the tested path:
 makepkg -si
 ```
 
-It downloads the fork tarball, applies the two patches in order, and installs the udev rule.
+It downloads the fork tarball, applies the three patches in order, and installs the udev rule.
 
 ## Build manually
 
@@ -52,6 +62,7 @@ git checkout v1.94.10-goodix538d.2
 
 patch -Np1 -i /path/to/patches/fix-tests-foreach.patch
 patch -Np1 -i /path/to/patches/goodix53xd-window.patch
+patch -Np1 -i /path/to/patches/goodix53xd-verify-retry.patch
 
 meson setup build -Ddrivers=goodixtls53xd -Dintrospection=false -Ddoc=false
 ninja -C build
@@ -79,7 +90,7 @@ fprintd-verify "$USER"
 The calibration is stored in
 `/var/lib/fprint/goodixtls53xd-fpn.bin`. A reinstall of `fprintd` data (or `fprintd-delete`) removes it; re-enroll afterwards.
 
-The driver asks for 16 samples per enrollment. It rejects a sample that scores too highly against an earlier sample from the same enrollment (duplicate threshold 5000); re-press in a different position when asked. These enrollment settings are part of the upstream fork; the runtime changes in this repository are limited to the capture window and finger-presence gate.
+The driver asks for 16 samples per enrollment. It rejects a sample that scores too highly against an earlier sample from the same enrollment (duplicate threshold 5000); re-press in a different position when asked. These enrollment settings are part of the upstream fork; the runtime changes in this repository are limited to the capture window, finger-presence gate, and verify/identify retry policy.
 
 ## Resume handling
 
@@ -148,6 +159,6 @@ The driver can dump raw/enrolled frames when `GOODIX53XD_DUMP` is set to a path 
 
 ## Known limits
 
-- The sensor has a small active area; off-center or dry presses still fail. _Mine didn't fail most of the time._'
+- The sensor has a small active area; off-center or dry presses can still fail even with the second-frame retry.
 - The keypoint gate is a heuristic. It prevents false captures; it is not an anti-spoofing mechanism.
 - The image-window offset is per-unit. Verify the debug line if matching is poor on a different 538d.
