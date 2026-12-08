@@ -8,7 +8,8 @@ This repository fixes the Linux-side capture problems that caused those failures
 
 1. **The image window was built from the wrong calibration fields.** The old code used `OTP[26]` and `OTP[45]` minus 6/4, which read a window shifted by about six rows. The patch uses the four FDT bytes at `OTP[33]`, `OTP[41]`, `OTP[42]`, and `OTP[43]` plus a per-unit offset.
 2. **The finger-presence gate was too low.** The old keypoint threshold of 5 accepted an empty-platen outlier, producing a “not matched” result with no finger. The patch raises the threshold to 30, which still accepts genuine presses measured at 34–79 keypoints.
-3. **Verification gave each touch only one frame.** A sweaty or slightly misplaced press could fail before a usable frame was captured. The verifier now tries two frames per touch and lets the matcher see frames that are weaker than the enrollment gate; the SIGFM score threshold is unchanged.
+3. **Verification gave each touch only one frame.** A sweaty or slightly misplaced press could fail before a usable frame was captured. The verifier now tries up to three frames per touch and lets the matcher see frames that are weaker than the enrollment gate; the SIGFM score threshold is unchanged.
+4. **Verification required two strong template samples.** The matcher compares the probe against all 16 stored enrollment samples, but it returned the *second-best* score. A marginal press often correlates strongly with one stored sample but not two, so a correct finger was rejected while the score was still below the unchanged threshold. Verification now uses the best sample. Identification keeps the second-best rule, so one coincidental high score in a larger gallery cannot accept a wrong print.
 
 The result is a Linux-only fix. It does not add a kernel module, flash firmware, or require vendor software.
 
@@ -18,7 +19,7 @@ The result is a Linux-only fix. It does not add a kernel module, flash firmware,
 | --- | --- |
 | Linux-only enrollment and verify | Working on the tested unit |
 | Image window | Uses the FDT calibration bytes and a per-unit offset |
-| Marginal/sweaty presses | Tries a second frame per touch; hardware validation pending |
+| Marginal/sweaty presses | Tries up to three frames and uses the best enrollment sample; initial daily check on the test unit ~9/10, multi-day validation in progress |
 | False match with no finger | Fixed by the keypoint gate |
 | Hibernate/resume | Optional read-only sensor-presence check |
 | New kernel module | Not needed; the sensor is USB + `libfprint`/`fprintd` |
@@ -28,7 +29,7 @@ The result is a Linux-only fix. It does not add a kernel module, flash firmware,
 ## Tested environment
 
 - Arch Linux, kernel `7.2.9-arch1-1`
-- `libfprint-goodix-538d` `1.94.10-2` (the package in this repository)
+- `libfprint-goodix-538d` `1.94.10-4` (the package in this repository)
 - Fork tag `v1.94.10-goodix538d.2` (commit `037912c1`)
 - `fprintd` `1.94.5-2`
 - Sensor: APP `GF5298_GM168SEC_APP_13016`, IAP `MILAN_GM168SEC_IAP_10007`

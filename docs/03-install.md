@@ -22,7 +22,7 @@ This package is for Linux-only use. If the sensor was previously used by Windows
 makepkg -si
 ```
 
-The package is `libfprint-goodix-538d` `1.94.10-2`. It provides `libfprint`, so it will replace/conflict with the distribution `libfprint`. That is intentional: the fork contains the 538d driver and matcher.
+The package is `libfprint-goodix-538d` `1.94.10-4`. It provides `libfprint`, so it will replace/conflict with the distribution `libfprint`. That is intentional: the fork contains the 538d driver and matcher.
 
 The PKGBUILD applies:
 

@@ -1,13 +1,15 @@
+diff --git a/libfprint/drivers/goodixtls/goodix53xd.c b/libfprint/drivers/goodixtls/goodix53xd.c
+index 293e85f..9d62f0d 100644
 --- a/libfprint/drivers/goodixtls/goodix53xd.c
 +++ b/libfprint/drivers/goodixtls/goodix53xd.c
-@@ -81,6 +81,15 @@
+@@ -85,6 +85,15 @@
  #define GOODIX53XD_IMG_WINDOW_OFFSET 0x7f
  // Delay between finger-detection polls (ms).
  #define GOODIX53XD_FINGER_POLL_MS 80
-+// Try more than one frame per finger-down. A marginal first frame (sweat,
-+// partial contact, a little movement) should not end the attempt; the next
++// Try up to three frames per finger-down. A marginal first frame (sweat,
++// partial contact, a little movement) should not end the attempt; a later
 +// frame may be good enough to match.
-+#define GOODIX53XD_VERIFY_FRAMES 2U
++#define GOODIX53XD_VERIFY_FRAMES 3U
 +// Verification accepts weaker frames than enrollment. Sweat and partial
 +// contact can drop the keypoint count below the enrollment gate, but the
 +// SIGFM score still has to pass. Enrollment keeps the stricter gate so blank
@@ -16,7 +18,7 @@
  // Print data format: (version, calibration session id, raw 12-bit frames).
  // Version 1 prints (plain "aay" of 8-bit images without fixed-pattern
  // removal) are rejected and must be re-enrolled.
-@@ -129,6 +138,12 @@
+@@ -141,6 +150,12 @@ struct _FpiDeviceGoodixTls53XD {
    // before calling fpi_ssm_mark_failed(), which asserts none is pending.
    gboolean poll_timeout_pending;
  
@@ -29,7 +31,7 @@
    // Deferred verify/identify result reporting
    gboolean verify_wait_finger_up;
    gboolean pending_result_report;
-@@ -577,6 +592,11 @@
+@@ -690,6 +705,11 @@ static gboolean finger_is_present(FpiDeviceGoodixTls53XD* self)
      return self->last_keypoints >= GOODIX53XD_FINGER_MIN_KEYPOINTS;
  }
  
@@ -41,7 +43,34 @@
  // Re-jump the task SSM to target_state after a short delay.
  // Uses fpi_ssm_jump_to_state_delayed so the pending timeout is stored in
  // ssm->timeout and automatically cancelled if the SSM is freed (e.g. via
-@@ -985,12 +1005,14 @@
+@@ -1026,9 +1046,13 @@ static void flush_pending_result(FpDevice* dev)
+ }
+ 
+ // Match the latest capture against one stored template. Returns -1 if the
+-// template isn't in the current print format.
++// template isn't in the current print format. Verification (1:1) uses the
++// best template sample, because the user has already named the finger and a
++// single good sample is enough. Identification (1:N) keeps the second-best
++// sample, so one coincidental high score in a larger gallery cannot accept a
++// wrong print.
+ static int match_against_template(FpiDeviceGoodixTls53XD* self,
+-                                  GVariant* tmpl_data)
++                                  GVariant* tmpl_data, gboolean best)
+ {
+     if (!print_data_is_current(tmpl_data))
+         return -1;
+@@ -1069,8 +1093,8 @@ static int match_against_template(FpiDeviceGoodixTls53XD* self,
+         goodix53xd_mean_frame(frames, samples->len, fpn);
+     }
+ 
+-    return goodix53xd_match_raw_template(self->captured_raw, frames,
+-                                         samples->len, fpn);
++    return goodix53xd_match_raw_template_pool(self->captured_raw, frames,
++                                              samples->len, fpn, best);
+ }
+ 
+ enum verify_states {
+@@ -1098,12 +1122,14 @@ static void verify_run_state(FpiSsm* ssm, FpDevice* dev)
      }
  
      case VERIFY_CAPTURE_CHECK:
@@ -57,7 +86,7 @@
          fpi_ssm_next_state(ssm);
          break;
  
-@@ -999,92 +1021,125 @@
+@@ -1112,92 +1138,125 @@ static void verify_run_state(FpiSsm* ssm, FpDevice* dev)
          SigfmImgInfo* probe = sigfm_extract(self->captured_image,
                                              GOODIX53XD_WIDTH, GOODIX53XD_HEIGHT);
          int keypoints = sigfm_keypoints_count(probe);
@@ -94,41 +123,10 @@
 -            flush_pending_result(dev);
 -            fpi_ssm_next_state(ssm);
 -            return;
-+                self->verify_wait_finger_up = TRUE;
-+            }
-         }
-+        else {
-+            dump_sample(self, "verify");
- 
+-        }
+-
 -        dump_sample(self, "verify");
-+            if (action == FPI_DEVICE_ACTION_IDENTIFY) {
-+                GPtrArray* gallery = NULL;
-+                FpPrint* match = NULL;
-+                int best_score = 0;
-+
-+                fpi_device_get_identify_data(dev, &gallery);
-+                for (guint i = 0; i < gallery->len; i++) {
-+                    FpPrint* tmpl = g_ptr_array_index(gallery, i);
-+                    GVariant* tmpl_data = NULL;
-+                    g_object_get(G_OBJECT(tmpl), "fpi-data", &tmpl_data, NULL);
-+                    if (tmpl_data == NULL)
-+                        continue;
-+                    int score = match_against_template(self, tmpl_data);
-+                    g_variant_unref(tmpl_data);
-+                    if (score < 0) {
-+                        fp_warn("identify: gallery[%u] has an outdated print "
-+                                "format, re-enroll it", i);
-+                        continue;
-+                    }
-+                    fp_dbg("identify: gallery[%u] sigfm corroborated %d", i,
-+                           score);
-+                    if (score >= GOODIX53XD_SIGFM_BEST_MIN &&
-+                        score > best_score) {
-+                        best_score = score;
-+                        match = tmpl;
-+                    }
-+                }
- 
+-
 -        if (action == FPI_DEVICE_ACTION_IDENTIFY) {
 -            GPtrArray* gallery = NULL;
 -            FpPrint* match = NULL;
@@ -147,40 +145,24 @@
 -                    fp_warn("identify: gallery[%u] has an outdated print "
 -                            "format, re-enroll it", i);
 -                    continue;
-+                if (match != NULL) {
-+                    queue_identify_report(self, match, NULL);
-+                    self->verify_wait_finger_up = FALSE;
-                 }
+-                }
 -                fp_dbg("identify: gallery[%u] sigfm corroborated %d", i, score);
 -                if (score >= GOODIX53XD_SIGFM_BEST_MIN && score > best_score) {
 -                    best_score = score;
 -                    match = tmpl;
-+                else if (self->verify_frames_tried <
-+                         GOODIX53XD_VERIFY_FRAMES) {
-+                    retry_frame = TRUE;
-+                }
-+                else if (!self->verify_saw_strong_finger) {
-+                    queue_identify_report(
-+                        self, NULL,
-+                        fpi_device_retry_new(FP_DEVICE_RETRY_REMOVE_FINGER));
-+                    self->verify_wait_finger_up = TRUE;
-+                }
-+                else {
-+                    queue_identify_report(self, NULL, NULL);
-+                    self->verify_wait_finger_up = TRUE;
-                 }
+-                }
 -            }
 -
 -            if (match != NULL) {
 -                queue_identify_report(self, match, NULL);
 -                self->verify_wait_finger_up = FALSE;
-             }
-             else {
--                queue_identify_report(self, NULL, NULL);
--                self->verify_wait_finger_up = TRUE;
 -            }
--        }
--        else {
+-            else {
+-                queue_identify_report(self, NULL, NULL);
+                 self->verify_wait_finger_up = TRUE;
+             }
+         }
+         else {
 -            FpPrint* print = NULL;
 -            GVariant* data = NULL;
 -            int best_score = 0;
@@ -194,6 +176,61 @@
 -            }
 -            fp_dbg("verify: corroborated sigfm %d (min %d)", best_score,
 -                   GOODIX53XD_SIGFM_BEST_MIN);
++            dump_sample(self, "verify");
++
++            if (action == FPI_DEVICE_ACTION_IDENTIFY) {
++                GPtrArray* gallery = NULL;
++                FpPrint* match = NULL;
++                int best_score = 0;
++
++                fpi_device_get_identify_data(dev, &gallery);
++                for (guint i = 0; i < gallery->len; i++) {
++                    FpPrint* tmpl = g_ptr_array_index(gallery, i);
++                    GVariant* tmpl_data = NULL;
++                    g_object_get(G_OBJECT(tmpl), "fpi-data", &tmpl_data, NULL);
++                    if (tmpl_data == NULL)
++                        continue;
++                    int score = match_against_template(self, tmpl_data, FALSE);
++                    g_variant_unref(tmpl_data);
++                    if (score < 0) {
++                        fp_warn("identify: gallery[%u] has an outdated print "
++                                "format, re-enroll it", i);
++                        continue;
++                    }
++                    fp_dbg("identify: gallery[%u] sigfm corroborated %d "
++                           "(second pool)", i, score);
++                    if (score >= GOODIX53XD_SIGFM_BEST_MIN &&
++                        score > best_score) {
++                        best_score = score;
++                        match = tmpl;
++                    }
++                }
+ 
+-            if (best_score >= GOODIX53XD_SIGFM_BEST_MIN) {
+-                queue_verify_report(self, FPI_MATCH_SUCCESS, NULL);
+-                self->verify_wait_finger_up = FALSE;
++                if (match != NULL) {
++                    queue_identify_report(self, match, NULL);
++                    self->verify_wait_finger_up = FALSE;
++                }
++                else if (self->verify_frames_tried <
++                         GOODIX53XD_VERIFY_FRAMES) {
++                    retry_frame = TRUE;
++                }
++                else if (!self->verify_saw_strong_finger) {
++                    queue_identify_report(
++                        self, NULL,
++                        fpi_device_retry_new(FP_DEVICE_RETRY_REMOVE_FINGER));
++                    self->verify_wait_finger_up = TRUE;
++                }
++                else {
++                    queue_identify_report(self, NULL, NULL);
++                    self->verify_wait_finger_up = TRUE;
++                }
+             }
+             else {
+-                queue_verify_report(self, FPI_MATCH_FAIL, NULL);
+-                self->verify_wait_finger_up = TRUE;
 +                FpPrint* print = NULL;
 +                GVariant* data = NULL;
 +                int best_score = 0;
@@ -202,19 +239,12 @@
 +                g_object_get(G_OBJECT(print), "fpi-data", &data, NULL);
 +                if (data != NULL) {
 +                    // Outdated formats were refused in dev_verify().
-+                    best_score = MAX(match_against_template(self, data), 0);
++                    best_score = MAX(match_against_template(self, data, TRUE), 0);
 +                    g_variant_unref(data);
 +                }
-+                fp_dbg("verify: corroborated sigfm %d (min %d)", best_score,
-+                       GOODIX53XD_SIGFM_BEST_MIN);
- 
--            if (best_score >= GOODIX53XD_SIGFM_BEST_MIN) {
--                queue_verify_report(self, FPI_MATCH_SUCCESS, NULL);
--                self->verify_wait_finger_up = FALSE;
--            }
--            else {
--                queue_verify_report(self, FPI_MATCH_FAIL, NULL);
--                self->verify_wait_finger_up = TRUE;
++                fp_dbg("verify: corroborated sigfm %d (min %d, best pool)",
++                       best_score, GOODIX53XD_SIGFM_BEST_MIN);
++
 +                if (best_score >= GOODIX53XD_SIGFM_BEST_MIN) {
 +                    queue_verify_report(self, FPI_MATCH_SUCCESS, NULL);
 +                    self->verify_wait_finger_up = FALSE;
@@ -248,7 +278,7 @@
          if (self->verify_wait_finger_up)
              flush_pending_result(dev);
  
-@@ -1107,7 +1162,7 @@
+@@ -1220,7 +1279,7 @@ static void verify_run_state(FpiSsm* ssm, FpDevice* dev)
          break;
  
      case VERIFY_WAIT_UP_CHECK:
@@ -257,7 +287,7 @@
              g_clear_pointer(&self->captured_image, g_free);
              poll_again(dev, ssm, VERIFY_WAIT_UP);
              return;
-@@ -1133,6 +1188,8 @@
+@@ -1246,6 +1305,8 @@ static void verify_ssm_done(FpiSsm* ssm, FpDevice* dev, GError* error)
  
      self->action_result_reported = FALSE;
      self->verify_wait_finger_up = FALSE;
@@ -266,7 +296,7 @@
  
      if (action == FPI_DEVICE_ACTION_IDENTIFY)
          fpi_device_identify_complete(dev, error);
-@@ -1228,6 +1285,8 @@
+@@ -1341,6 +1402,8 @@ static void dev_verify(FpDevice* dev)
      clear_pending_result(self);
      self->action_result_reported = FALSE;
      self->verify_wait_finger_up = FALSE;
@@ -275,3 +305,150 @@
  
      self->task_ssm = fpi_ssm_new(dev, verify_run_state, VERIFY_NUM_STATES);
      fpi_ssm_start(self->task_ssm, verify_ssm_done);
+diff --git a/libfprint/drivers/goodixtls/goodix53xd_match.c b/libfprint/drivers/goodixtls/goodix53xd_match.c
+index de36aba..79e75da 100644
+--- a/libfprint/drivers/goodixtls/goodix53xd_match.c
++++ b/libfprint/drivers/goodixtls/goodix53xd_match.c
+@@ -154,22 +154,28 @@ void goodix53xd_enhance_frame(const Goodix53xdPix* frame, const float* fpn,
+     }
+ }
+ 
+-// Returns the *second*-highest per-sample SIGFM score across the template's
+-// stored samples, not the single best one. Taking the max of many independent
+-// pairwise comparisons (8 samples per enrolled finger, times the gallery size
+-// on identify) inflates the false-accept rate well beyond what a single-pair
+-// threshold calibration suggests: a lone coincidentally-high score against
+-// one stored sample is enough to accept with max-pooling, and on this small
+-// 64x80 sensor with few SIFT keypoints such one-off collisions are common
+-// enough to cause cross-finger false accepts (e.g. left index confused for an
+-// already-enrolled right index). Requiring two independent stored samples to
+-// each clear the threshold keeps genuine matches (which score highly
+-// consistently) intact while making a single spurious high score
+-// insufficient.
+-int goodix53xd_match_template(SigfmImgInfo* probe,
+-                              const guint8* const* samples, guint n_samples)
++// Combine the per-sample SIGFM scores. The default second-highest is used for
++// identification (1:N): taking the max of many independent pairwise
++// comparisons (16 samples per enrolled finger, times the gallery size)
++// inflates the false-accept rate well beyond what a single-pair threshold
++// calibration suggests. A lone coincidentally-high score against one stored
++// sample is enough to accept with max-pooling, and on this small 64x80 sensor
++// with few SIFT keypoints such one-off collisions are common enough to cause
++// cross-finger false accepts (e.g. left index confused for an already-enrolled
++// right index). Requiring two independent stored samples to each clear the
++// threshold keeps genuine matches (which score highly consistently) intact
++// while making a single spurious high score insufficient.
++//
++// Verification (1:1) passes best=TRUE instead. The user has already named the
++// finger, so there is no gallery to confuse, and one good stored sample is
++// enough. Offline evaluation with the actual 9-session calibration raised
++// right-middle acceptance from 17/44 to 34/44 with best pooling, while the
++// worst impostor score stayed at 5, far below the 24 threshold.
++int goodix53xd_match_template_pool(SigfmImgInfo* probe,
++                                   const guint8* const* samples,
++                                   guint n_samples, gboolean best)
+ {
+-    int best = 0;
++    int highest = 0;
+     int second_best = 0;
+ 
+     for (guint i = 0; i < n_samples; i++) {
+@@ -177,20 +183,27 @@ int goodix53xd_match_template(SigfmImgInfo* probe,
+             sigfm_extract(samples[i], GOODIX53XD_WIDTH, GOODIX53XD_HEIGHT);
+         int score = sigfm_match_score(probe, tmpl_info);
+         sigfm_free_info(tmpl_info);
+-        if (score > best) {
+-            second_best = best;
+-            best = score;
++        if (score > highest) {
++            second_best = highest;
++            highest = score;
+         }
+         else if (score > second_best) {
+             second_best = score;
+         }
+     }
+-    return second_best;
++    return best ? highest : second_best;
+ }
+ 
+-int goodix53xd_match_raw_template(const Goodix53xdPix* probe,
+-                                  const Goodix53xdPix* const* samples,
+-                                  guint n_samples, const float* fpn)
++int goodix53xd_match_template(SigfmImgInfo* probe,
++                              const guint8* const* samples, guint n_samples)
++{
++    return goodix53xd_match_template_pool(probe, samples, n_samples, FALSE);
++}
++
++int goodix53xd_match_raw_template_pool(const Goodix53xdPix* probe,
++                                       const Goodix53xdPix* const* samples,
++                                       guint n_samples, const float* fpn,
++                                       gboolean best)
+ {
+     g_autofree guint8* imgs = g_malloc(n_samples * GOODIX53XD_FRAME_SIZE);
+     g_autofree const guint8** ptrs = g_new(const guint8*, n_samples);
+@@ -205,11 +218,19 @@ int goodix53xd_match_raw_template(const Goodix53xdPix* probe,
+ 
+     SigfmImgInfo* info =
+         sigfm_extract(probe_img, GOODIX53XD_WIDTH, GOODIX53XD_HEIGHT);
+-    int score = goodix53xd_match_template(info, ptrs, n_samples);
++    int score = goodix53xd_match_template_pool(info, ptrs, n_samples, best);
+     sigfm_free_info(info);
+     return score;
+ }
+ 
++int goodix53xd_match_raw_template(const Goodix53xdPix* probe,
++                                  const Goodix53xdPix* const* samples,
++                                  guint n_samples, const float* fpn)
++{
++    return goodix53xd_match_raw_template_pool(probe, samples, n_samples, fpn,
++                                              FALSE);
++}
++
+ int goodix53xd_match_raw_best_single(const Goodix53xdPix* probe,
+                                      const Goodix53xdPix* const* samples,
+                                      guint n_samples, const float* fpn)
+diff --git a/libfprint/drivers/goodixtls/goodix53xd_match.h b/libfprint/drivers/goodixtls/goodix53xd_match.h
+index 05be748..ec71aa3 100644
+--- a/libfprint/drivers/goodixtls/goodix53xd_match.h
++++ b/libfprint/drivers/goodixtls/goodix53xd_match.h
+@@ -30,9 +30,11 @@
+ 
+ // Minimum SIGFM match score (as returned by goodix53xd_match_raw_template())
+ // to accept a verify/identify. Calibrated offline with sigfm-eval over 538d
+-// captures of three fingers (16-sample templates, fixed pattern from other
+-// sessions): impostors scored at most 11, while genuine rejections stayed at
+-// 8% anywhere between 4 and 30. 24 keeps a 2x margin over the worst impostor.
++// captures (16-sample templates): with the actual enrollment calibration,
++// best-of-samples verification accepted 34/44 right-middle and 57/57
++// second-finger probes, while the worst impostor scored 5. Identification
++// keeps second-best pooling so one coincidental sample cannot accept a wrong
++// print. 24 keeps a wide margin over the worst impostor.
+ #define GOODIX53XD_SIGFM_BEST_MIN 24
+ 
+ // Enrollment sessions kept in the fixed-pattern calibration (oldest dropped).
+@@ -58,14 +60,23 @@ void goodix53xd_enhance_frame(const Goodix53xdPix* frame, const float* fpn,
+                               guint8* out);
+ 
+ // Score a probe against the stored 8-bit samples of one enrolled template.
++// The default is the *second*-highest score across the template samples; the
++// *_pool() variant can also return the highest score for offline comparison.
+ int goodix53xd_match_template(SigfmImgInfo* probe,
+                               const guint8* const* samples, guint n_samples);
++int goodix53xd_match_template_pool(SigfmImgInfo* probe,
++                                   const guint8* const* samples,
++                                   guint n_samples, gboolean best);
+ 
+ // Score a raw probe frame against the raw frames of one enrolled template,
+ // enhancing all of them with the same fixed pattern first.
+ int goodix53xd_match_raw_template(const Goodix53xdPix* probe,
+                                   const Goodix53xdPix* const* samples,
+                                   guint n_samples, const float* fpn);
++int goodix53xd_match_raw_template_pool(const Goodix53xdPix* probe,
++                                       const Goodix53xdPix* const* samples,
++                                       guint n_samples, const float* fpn,
++                                       gboolean best);
+ 
+ // Highest SIGFM score of `probe` against any single one of `samples` (all
+ // raw, enhanced with fpn, which may be NULL). Used at enrollment to spot a

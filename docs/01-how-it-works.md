@@ -36,13 +36,19 @@ The fork already contains SIGFM matching and FPN calibration. Two details matter
 - One enrollment session is not enough. The driver needs at least two enrollment sessions to build a useful FPN calibration in `/var/lib/fprint/goodixtls53xd-fpn.bin`.
 - The driver asks for 16 enrollment samples, and rejects a sample that is too similar to an earlier sample from the same enrollment (duplicate score threshold 5000). This improves coverage on a small sensor.
 
-These enrollment settings are part of the upstream fork; the runtime changes in this repository are limited to the capture window, the finger-presence gate, and the verify/identify retry policy.
+These enrollment settings are part of the upstream fork; the runtime changes in this repository are limited to the capture window, the finger-presence gate, the verify/identify retry policy, and verification pooling.
 
 ### 4. Verification used only one frame per touch
 
-The verifier used to capture one frame, match it, and then wait for the finger to lift if it failed. A sweaty or slightly misplaced press could produce a weak first frame even when a usable frame was available a moment later. The verifier now tries two frames per finger-down attempt and lets the matcher see frames that are weaker than the enrollment gate. The SIGFM score threshold is unchanged, so this is not a blanket threshold reduction.
+The verifier used to capture one frame, match it, and then wait for the finger to lift if it failed. A sweaty or slightly misplaced press could produce a weak first frame even when a usable frame was available a moment later. The verifier now tries up to three frames per finger-down attempt and lets the matcher see frames that are weaker than the enrollment gate. The SIGFM score threshold is unchanged, so this is not a blanket threshold reduction.
 
-Even with all fixes, this is a small sensor with a limited sensing area. A press can still fail if the finger is dry, off-center, or moving. The retry gives the matcher a second look at the same touch, but it does not make the sensor infallible.
+### 5. Verification counted the second-best template sample
+
+SIGFM compares the probe against each of the 16 stored enrollment samples. The driver used the *second-highest* of those 16 scores, not the highest. That is a reasonable rule for identification, where one coincidental high score against a large gallery should not be enough to accept a wrong print.
+
+For verification it was too strict. The user has already named the finger, so there is no gallery to confuse. A marginal press often correlates strongly with one stored sample but not with a second one, and the second-best score stayed below 24 even though the press was genuine. Verification now uses the best of the 16 samples; identification keeps the second-best rule. The SIGFM threshold remains 24.
+
+Even with all fixes, this is a small sensor with a limited sensing area. A press can still fail if the finger is dry, far off-center, or moving. The retry and best-sample change give the matcher additional looks at the same touch, but they do not make the sensor infallible.
 
 ## Suspend and resume
 

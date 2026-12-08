@@ -23,5 +23,6 @@ venv/
 # makepkg caches file:// sources and the upstream tarball in $startdir
 /fix-tests-foreach.patch
 /goodix53xd-window.patch
+/goodix53xd-verify-retry.patch
 /99-fingerprint-goodix.rules
 /v1.94.10-goodix538d.2.tar.gz

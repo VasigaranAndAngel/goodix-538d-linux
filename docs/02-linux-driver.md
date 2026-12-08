@@ -35,10 +35,11 @@ Use it to check a different unit. The offset is per-unit; do not assume it is un
 
 ### `goodix53xd-verify-retry.patch`
 
-Changes the verify/identify state machine to try two frames per finger-down attempt:
+Changes the verify/identify state machine to try up to three frames per finger-down attempt:
 
 - verification accepts frames with at least 8 keypoints, while enrollment keeps the stricter 30-keypoint gate;
 - a failed or weak frame jumps back to capture instead of reporting failure immediately;
+- verification uses the best of the 16 stored template samples, while identification keeps the second-best score so a larger gallery cannot be falsely accepted;
 - the SIGFM score threshold remains 24.
 
 If every frame was weak, the driver asks for a cleaner press instead of reporting a hard “not matched”. The patch does not change enrollment, the print format, or the matcher threshold; existing prints remain valid.
@@ -90,7 +91,7 @@ fprintd-verify "$USER"
 The calibration is stored in
 `/var/lib/fprint/goodixtls53xd-fpn.bin`. A reinstall of `fprintd` data (or `fprintd-delete`) removes it; re-enroll afterwards.
 
-The driver asks for 16 samples per enrollment. It rejects a sample that scores too highly against an earlier sample from the same enrollment (duplicate threshold 5000); re-press in a different position when asked. These enrollment settings are part of the upstream fork; the runtime changes in this repository are limited to the capture window, finger-presence gate, and verify/identify retry policy.
+The driver asks for 16 samples per enrollment. It rejects a sample that scores too highly against an earlier sample from the same enrollment (duplicate threshold 5000); re-press in a different position when asked. These enrollment settings are part of the upstream fork; the runtime changes in this repository are limited to the capture window, finger-presence gate, verify/identify retry policy, and verification pooling.
 
 ## Resume handling
 
